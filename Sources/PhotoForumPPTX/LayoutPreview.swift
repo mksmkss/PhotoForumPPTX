@@ -5,7 +5,7 @@ import QuickLookThumbnailing
 /// 設定画面用: 実際の書き出しと同じ処理でサンプルのpptxを作り、QuickLookで1枚目を画像にする
 @MainActor
 enum LayoutPreview {
-    static func render(model: AppModel, layout: SlideLayout, twoUp: Bool) async -> NSImage? {
+    static func render(model: AppModel, layout: SlideLayout, twoUp: Bool, camera: String = "α1 II / ILCE-1M2", lens: String = "FE 50mm F1.2 GM", infoPanelOnly: Bool = false) async -> NSImage? {
         let fm = FileManager.default
         let dir = fm.temporaryDirectory.appendingPathComponent("pfp-preview-\(UUID().uuidString)")
         defer { try? fm.removeItem(at: dir) }
@@ -16,7 +16,7 @@ enum LayoutPreview {
             let url = dir.appendingPathComponent("sample\(i).jpg")
             guard writeSample(to: url, hue: hue, size: twoUp ? CGSize(width: 600, height: 800) : CGSize(width: 1200, height: 800)),
                   let p = Photo(url: url, cameras: model.cameras, lenses: model.lenses) else { return nil }
-            p.camera = "α1 II / ILCE-1M2"; p.lens = "FE 50mm F1.2 GM"; p.focal = "50"
+            p.camera = camera; p.lens = lens; p.focal = "50"
             p.shutter = "1/800"; p.aperture = "1.4"; p.iso = "400"
             photos.append(p)
         }
@@ -32,8 +32,15 @@ enum LayoutPreview {
                                   fonts: model.fonts, lineSpacing: model.lineSpacing, style: model.style, layout: layout, lineGap: model.lineGap, widths: model.widths)
         } catch { return nil }
 
-        let req = QLThumbnailGenerator.Request(fileAt: out, size: CGSize(width: 960, height: 540), scale: 2, representationTypes: .thumbnail)
-        return try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: req).nsImage
+        let size = CGSize(width: 960, height: 540)
+        let req = QLThumbnailGenerator.Request(fileAt: out, size: size, scale: 2, representationTypes: .thumbnail)
+        guard let img = try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: req).nsImage else { return nil }
+        guard infoPanelOnly, layout == .compact, let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return img }
+        // 右の情報欄の下半分(カメラ・レンズ・撮影情報)だけを切り出して大きく見せる
+        let w = CGFloat(cg.width), h = CGFloat(cg.height)
+        let rect = CGRect(x: w * 0.845, y: h * 0.68, width: w * 0.155, height: h * 0.32)
+        guard let crop = cg.cropping(to: rect) else { return img }
+        return NSImage(cgImage: crop, size: NSSize(width: rect.width / 2, height: rect.height / 2))
     }
 
     private static func writeSample(to url: URL, hue: Double, size: CGSize) -> Bool {

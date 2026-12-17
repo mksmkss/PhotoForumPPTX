@@ -87,3 +87,32 @@ enum DefaultTables {
     /// 既定値を増やしたら上げる(既存ユーザーの表にも新しい既定値が入る)
     static let version = 3
 }
+
+/// スライドに入れるカメラ名の書式
+enum CameraFormat: String, CaseIterable, Identifiable {
+    case nameAndModel, nameAndModelLines, nameOnly, modelOnly
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .nameAndModel: return "表示名 / 型番"
+        case .nameAndModelLines: return "表示名 ⏎ 型番(2行)"
+        case .nameOnly: return "表示名のみ"
+        case .modelOnly: return "型番のみ(EXIFのまま)"
+        }
+    }
+    static var current: CameraFormat {
+        CameraFormat(rawValue: UserDefaults.standard.string(forKey: "cameraFormat") ?? "") ?? .nameAndModel
+    }
+    /// 型番(EXIF)と表示名(対応表。無ければ空)から、スライドに入る文字を作る
+    func text(model: String, name: String?) -> String {
+        guard let name, !name.isEmpty else { return model }
+        // 表示名が型番と同じ(改行の有無だけ違う)ときは、二重にせず表示名だけを使う
+        let same = name.replacingOccurrences(of: "\n", with: " ") == model
+        switch self {
+        case .nameAndModel: return same ? name : "\(name) / \(model)"
+        case .nameAndModelLines: return same ? name : "\(name)\n\(model)"
+        case .nameOnly: return name
+        case .modelOnly: return model
+        }
+    }
+}

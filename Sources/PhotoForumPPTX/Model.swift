@@ -66,6 +66,9 @@ final class Photo: ObservableObject, Identifiable {
     @Published var aperture = ""
     @Published var iso = ""
     @Published var note = ""
+    /// EXIFの生の型番・レンズ名(対応表のキー。表示名の編集で使う)
+    var exifCamera = ""
+    var exifLens = ""
 
     init?(url: URL, cameras: MapTable, lenses: MapTable) {
         guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
@@ -92,9 +95,11 @@ final class Photo: ObservableObject, Identifiable {
         let tiff = p[kCGImagePropertyTIFFDictionary] as? [CFString: Any] ?? [:]
 
         if let model = tiff[kCGImagePropertyTIFFModel] as? String {
+            exifCamera = model
             camera = Photo.cameraText(model: model, table: cameras)
         }
         if let l = exif[kCGImagePropertyExifLensModel] as? String {
+            exifLens = l
             lens = lenses.lookup(l) ?? l
         }
         if let f = exif[kCGImagePropertyExifFocalLength] as? Double {
@@ -109,8 +114,7 @@ final class Photo: ObservableObject, Identifiable {
     }
 
     static func cameraText(model: String, table: MapTable) -> String {
-        if let name = table.lookup(model) { return name == model ? model : "\(name) / \(model)" }
-        return model
+        CameraFormat.current.text(model: model, name: table.lookup(model))
     }
 
     static func trim(_ v: Double) -> String {
@@ -133,6 +137,8 @@ final class AppModel: ObservableObject {
     @Published var studentID: String { didSet { save() } }
     @Published var name: String { didSet { save() } }
     @Published var status = ""
+    /// スライドに入れるカメラ名の書式(次に読み込む写真から反映)
+    @Published var cameraFormat: CameraFormat = .current { didSet { UserDefaults.standard.set(cameraFormat.rawValue, forKey: "cameraFormat") } }
     @Published var update: ReleaseCheck.Found?
     @Published var fonts: SlideFonts { didSet { saveFonts() } }
     /// 撮影情報ボックスの行間(1.0 = 100%)
@@ -242,7 +248,36 @@ final class AppModel: ObservableObject {
         UserDefaults.standard.set(rememberedLenses, forKey: "rememberedLenses")
     }
 
-    func remove(_ id: UUID) { _ = detach(id) }
+    // MARK: 取り消し / やり直し(⌘Z / ⇧⌘Z)
+
+    /// スライドの並び・削除用の UndoManager。テキスト欄の取り消し(ウィンドウ側)とは別にしてあり、
+    /// ⌘Z は入力中ならテキスト欄へ、そうでなければこちらへ振り分ける(PhotoForumApp の commands)
+    let undoManager = UndoManager()
+
+    private typealias Arrangement = [(photo: Photo, pair: Bool)]
+    private var arrangement: Arrangement { photos.map { ($0, $0.pairWithNext) } }
+
+    private func restore(_ a: Arrangement, name: String) {
+        let current = arrangement
+        undoManager.registerUndo(withTarget: self) { target in
+            MainActor.assumeIsolated { target.restore(current, name: name) }
+        }
+        undoManager.setActionName(name)
+        photos = a.map(\.photo)
+        for (p, pair) in a { p.pairWithNext = pair }
+    }
+
+    /// 並び・削除・追加の変更を、取り消せる形で行う
+    private func undoable(_ name: String, _ body: () -> Void) {
+        let before = arrangement
+        body()
+        undoManager.registerUndo(withTarget: self) { target in
+            MainActor.assumeIsolated { target.restore(before, name: name) }
+        }
+        undoManager.setActionName(name)
+    }
+
+    func remove(_ id: UUID) { undoable("写真を削除") { _ = detach(id) } }
 
     /// スライド単位の並び(2段組みは2枚で1スライド)
     var slides: [[Photo]] { PPTXBuilder.slideGroups(photos) }
@@ -268,24 +303,48 @@ final class AppModel: ObservableObject {
 
     /// ドラッグした写真を、target と同じスライドの右側に並べる(target が単独スライドのときだけ)
     func place(_ id: UUID, besides target: UUID) {
-        guard id != target, let p = detach(id), let t = photos.firstIndex(where: { $0.id == target }) else { return }
-        photos.insert(p, at: t + 1)
-        photos[t].pairWithNext = true
-        normalizePairs()
+        guard id != target, photos.contains(where: { $0.id == id }) else { return }
+        undoable("写真を移動") {
+            guard let p = detach(id), let t = photos.firstIndex(where: { $0.id == target }) else { return }
+            photos.insert(p, at: t + 1)
+            photos[t].pairWithNext = true
+            normalizePairs()
+        }
+    }
+
+    /// スライドごと(2段組みなら2枚とも)、slideIndex 番目のスライドの手前に移動する
+    func moveSlide(_ id: UUID, beforeSlide slideIndex: Int) {
+        let groups = slides
+        guard let from = groups.firstIndex(where: { $0.contains { $0.id == id } }) else { return }
+        // 自分の直前・直後の隙間への移動は何も変わらない
+        guard slideIndex != from, slideIndex != from + 1 else { return }
+        undoable("スライドを移動") {
+            var order = groups
+            let g = order.remove(at: from)
+            order.insert(g, at: slideIndex > from ? slideIndex - 1 : slideIndex)
+            photos = order.flatMap { $0 }
+            for grp in order where grp.count == 2 { grp[0].pairWithNext = true; grp[1].pairWithNext = false }
+            for grp in order where grp.count == 1 { grp[0].pairWithNext = false }
+        }
     }
 
     /// ドラッグした写真を、slideIndex 番目のスライドの手前(末尾なら最後)に単独スライドとして置く
     func place(_ id: UUID, beforeSlide slideIndex: Int) {
-        guard let p = detach(id) else { return }
-        let groups = slides
-        let at = groups.prefix(max(0, slideIndex)).reduce(0) { $0 + $1.count }
-        photos.insert(p, at: min(at, photos.count))
-        normalizePairs()
+        guard photos.contains(where: { $0.id == id }) else { return }
+        undoable("写真を移動") {
+            guard let p = detach(id) else { return }
+            let groups = slides
+            let at = groups.prefix(max(0, slideIndex)).reduce(0) { $0 + $1.count }
+            photos.insert(p, at: min(at, photos.count))
+            normalizePairs()
+        }
     }
 
     func add(urls: [URL]) {
-        for u in urls {
-            if let p = Photo(url: u, cameras: cameras, lenses: lenses) { photos.append(p) }
+        undoable("写真を追加") {
+            for u in urls {
+                if let p = Photo(url: u, cameras: cameras, lenses: lenses) { photos.append(p) }
+            }
         }
     }
 
@@ -301,7 +360,10 @@ final class AppModel: ObservableObject {
         guard !photos.isEmpty else { return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [UTType(filenameExtension: "pptx")!]
-        panel.nameFieldStringValue = "写真投稿フォーラム.pptx"
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        panel.nameFieldStringValue = "写真投稿フォーラム_\(f.string(from: Date())).pptx"
         panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
         guard panel.runModal() == .OK, let out = panel.url else { return }
         do {

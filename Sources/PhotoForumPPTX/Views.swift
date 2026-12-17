@@ -13,6 +13,12 @@ struct PhotoForumApp: App {
                 Button("アップデートを確認…") { Task { await model.checkForUpdate(manual: true) } }
                 Button("zipファイルからアップデート…") { Updater.chooseZip() }
             }
+            CommandGroup(replacing: .undoRedo) {
+                Button("取り消す") { Self.undo(model, redo: false) }
+                    .keyboardShortcut("z", modifiers: .command)
+                Button("やり直す") { Self.undo(model, redo: true) }
+                    .keyboardShortcut("z", modifiers: [.command, .shift])
+            }
             HelpCommands()
         }
         Window("使い方", id: "help") { HelpView() }
@@ -20,6 +26,15 @@ struct PhotoForumApp: App {
         Settings {
             SettingsView().environmentObject(model)
         }
+    }
+}
+
+extension PhotoForumApp {
+    /// テキスト入力中は入力欄の取り消し、それ以外はスライドの取り消し
+    @MainActor static func undo(_ model: AppModel, redo: Bool) {
+        if let tv = NSApp.keyWindow?.firstResponder as? NSTextView, tv.isFieldEditor || tv.isEditable {
+            if redo { tv.undoManager?.redo() } else { tv.undoManager?.undo() }
+        } else if redo { model.undoManager.redo() } else { model.undoManager.undo() }
     }
 }
 
@@ -100,10 +115,14 @@ struct ContentView: View {
                         gap(before: slides.count)
                     }
                     .padding(.horizontal, 10)
+                    .background(DragAutoScroll())
                 }
             }
         }
     }
+
+    /// スライドごとドラッグするときの目印(写真単体のドラッグは UUID だけ)
+    static let slidePrefix = "slide:"
 
     /// スライドの間。ここにドロップすると、その位置に単独スライドとして入る
     func gap(before index: Int) -> some View {
@@ -111,7 +130,12 @@ struct ContentView: View {
             .overlay(Capsule().fill(Color.accentColor).frame(height: 3).opacity(gapTarget == index ? 1 : 0))
             .contentShape(Rectangle())
             .dropDestination(for: String.self) { items, _ in
-                guard let id = items.first.flatMap(UUID.init(uuidString:)) else { return false }
+                guard let s = items.first else { return false }
+                if s.hasPrefix(Self.slidePrefix) {
+                    guard let id = UUID(uuidString: String(s.dropFirst(Self.slidePrefix.count))) else { return false }
+                    model.moveSlide(id, beforeSlide: index); return true
+                }
+                guard let id = UUID(uuidString: s) else { return false }
                 model.place(id, beforeSlide: index); return true
             } isTargeted: { gapTarget = $0 ? index : (gapTarget == index ? nil : gapTarget) }
     }
@@ -119,7 +143,13 @@ struct ContentView: View {
     /// 1スライド分。写真が1枚なら右に「並べる」ためのドロップ枠を出す
     func slideCard(_ group: [Photo], number: Int) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("スライド \(number)").font(.caption).foregroundStyle(.secondary)
+            HStack(spacing: 4) {
+                Image(systemName: "line.3.horizontal")
+                Text("スライド \(number)")
+                Spacer()
+            }
+            .font(.caption).foregroundStyle(.secondary)
+            .contentShape(Rectangle())
             HStack(alignment: .top, spacing: 10) {
                 ForEach(group) { p in
                     PhotoRow(photo: p, compact: group.count == 2, onRemove: { model.remove(p.id) })
@@ -132,6 +162,12 @@ struct ContentView: View {
         }
         .padding(8)
         .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.08)))
+        // カードの余白・見出しをつかんでスライドごと移動(入力欄・サムネイルは各自の操作が優先)
+        .contentShape(Rectangle())
+        .draggable(Self.slidePrefix + (group.first?.id.uuidString ?? "")) {
+            DragAutoScroll.began()
+            return Text("スライド \(number)").padding(8).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 6))
+        }
     }
 
     func pairSlot(for target: Photo) -> some View {
@@ -184,6 +220,7 @@ struct PhotoRow: View {
             }
             .frame(width: compact ? nil : 110, height: 80).frame(maxWidth: compact ? .infinity : nil).background(Color.black)
             .draggable(photo.id.uuidString) {
+                let _ = DragAutoScroll.began()
                 if let t = photo.thumbnail { Image(nsImage: t).resizable().scaledToFit().frame(width: 90, height: 66) }
             }
             .help("ドラッグして並べ替え・2段組み")
@@ -200,13 +237,16 @@ struct PhotoRow: View {
                     TextField("備考 (例: *Step Crop: 70mm equiv.)", text: $photo.note)
                 }
                 if compact {
-                    suggestField("カメラ", $photo.camera, cameraCandidates)
-                    SuggestField(label: "レンズ", text: $photo.lens, candidates: lensCandidates, allowsBreak: true, onCommit: { model.rememberLens($0, focal: photo.focal) })
+                    HStack(spacing: 2) { suggestField("カメラ", $photo.camera, cameraCandidates); NameEditButton(photo: photo, lens: false) }
+                    HStack(spacing: 2) { SuggestField(label: "レンズ", text: $photo.lens, candidates: lensCandidates, allowsBreak: true, onCommit: { model.rememberLens($0, focal: photo.focal) }); NameEditButton(photo: photo, lens: true) }
                     HStack { field("焦点距離(mm)", $photo.focal); field("SS", $photo.shutter) }
                     HStack { field("F", $photo.aperture); field("ISO", $photo.iso) }
                 } else {
                     Grid(alignment: .leading, horizontalSpacing: 6, verticalSpacing: 3) {
-                        GridRow { suggestField("カメラ", $photo.camera, cameraCandidates); SuggestField(label: "レンズ", text: $photo.lens, candidates: lensCandidates, allowsBreak: true, onCommit: { model.rememberLens($0, focal: photo.focal) }) }
+                        GridRow {
+                            HStack(spacing: 2) { suggestField("カメラ", $photo.camera, cameraCandidates); NameEditButton(photo: photo, lens: false) }
+                            HStack(spacing: 2) { SuggestField(label: "レンズ", text: $photo.lens, candidates: lensCandidates, allowsBreak: true, onCommit: { model.rememberLens($0, focal: photo.focal) }); NameEditButton(photo: photo, lens: true) }
+                        }
                         GridRow {
                             HStack { field("焦点距離(mm)", $photo.focal); field("SS", $photo.shutter) }
                             HStack { field("F", $photo.aperture); field("ISO", $photo.iso) }
@@ -215,6 +255,15 @@ struct PhotoRow: View {
                 }
             }
         }.padding(.vertical, 4)
+        // 同じ機種・同じレンズの他の写真にも、表示名の変更をそろえる
+        .onChange(of: photo.camera) { c in
+            guard !photo.exifCamera.isEmpty else { return }
+            for p in model.photos where p !== photo && p.exifCamera == photo.exifCamera && p.camera != c { p.camera = c }
+        }
+        .onChange(of: photo.lens) { l in
+            guard !photo.exifLens.isEmpty else { return }
+            for p in model.photos where p !== photo && p.exifLens == photo.exifLens && p.lens != l { p.lens = l }
+        }
         // 覚えているレンズを選んだら、焦点距離が空のときだけ自動で入れる
         .onChange(of: photo.lens) { l in
             if photo.focal.isEmpty, let f = model.lensFocal[l.trimmingCharacters(in: .whitespacesAndNewlines)] { photo.focal = f }
@@ -236,7 +285,7 @@ struct PhotoRow: View {
     }
 
     func suggestField(_ label: String, _ b: Binding<String>, _ candidates: [String]) -> some View {
-        SuggestField(label: label, text: b, candidates: candidates)
+        SuggestField(label: label, text: b, candidates: candidates, allowsBreak: true)
     }
 
     func field(_ label: String, _ b: Binding<String>) -> some View {
@@ -249,11 +298,9 @@ struct SettingsView: View {
     var body: some View {
         TabView {
             GeneralSettings().tabItem { Label("一般", systemImage: "gearshape") }
-            TableEditor(title: "EXIFのカメラ型番 → 表示名\n(例: ILCE-1M2 → α1 II。スライドには「α1 II / ILCE-1M2」と出ます)",
-                        keyLabel: "EXIFの型番", valueLabel: "表示名", table: model.cameras)
+            CameraSettings()
                 .tabItem { Label("カメラ名", systemImage: "camera") }
-            TableEditor(title: "EXIFのレンズ名 → 表示名\n(未登録ならEXIFの名前をそのまま使います)",
-                        keyLabel: "EXIFのレンズ名", valueLabel: "表示名", table: model.lenses)
+            CameraSettings(lens: true)
                 .tabItem { Label("レンズ名", systemImage: "camera.aperture") }
             FontSettings().tabItem { Label("フォント", systemImage: "textformat") }
             LayoutSettings().tabItem { Label("レイアウト", systemImage: "rectangle.split.2x1") }
@@ -265,9 +312,103 @@ struct SettingsView: View {
     }
 }
 
+/// カメラ名・レンズ名の対応表。行ごとに表示名の改行位置を決められ、選んだ行がスライドのプレビューに出る
+struct CameraSettings: View {
+    var lens = false
+    @EnvironmentObject var model: AppModel
+    @State private var image: NSImage?
+    /// プレビューに使う行(表示名の欄をクリックした行)
+    @State private var selectedID: UUID?
+
+    /// クリックした行。まだなければ、表示名に空白を含む最初の行(なければ先頭の行)
+    private func sample(_ table: MapTable) -> MapEntry {
+        table.entries.first { $0.id == selectedID }
+            ?? table.entries.first { !$0.key.isEmpty && ($0.value.contains(" ") || $0.value.contains("\n")) }
+            ?? table.entries.first
+            ?? MapEntry(key: "ILCE-1M2", value: "α1 II")
+    }
+
+    private func cameraText(_ e: MapEntry) -> String { model.cameraFormat.text(model: e.key.trimmingCharacters(in: .whitespaces), name: e.value) }
+    private func lensText(_ e: MapEntry) -> String { e.value.isEmpty ? e.key : e.value }
+    private func shown(_ s: String) -> String { s.replacingOccurrences(of: "\n", with: " ⏎ ") }
+
+    /// 選んだ行の表示名の、改行位置の候補(単語の切れ目)。選ぶとその位置で改行が入る
+    @ViewBuilder private func breakPicker(_ table: MapTable) -> some View {
+        if let i = table.entries.firstIndex(where: { $0.id == sample(table).id }) {
+            let e = table.entries[i]
+            let base = (e.value.isEmpty && lens ? e.key : e.value).replacingOccurrences(of: "\n", with: " ")
+            let words = base.split(separator: " ").map(String.init)
+            if words.count >= 2 {
+                let current = e.value.firstIndex(of: "\n").map { e.value[..<$0].split(separator: " ").count } ?? 0
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("改行する位置").font(.caption).foregroundStyle(.secondary)
+                    Picker("", selection: Binding(get: { current }, set: { k in
+                        selectedID = e.id
+                        table.entries[i].value = k == 0 ? words.joined(separator: " ")
+                            : words[..<k].joined(separator: " ") + "\n" + words[k...].joined(separator: " ")
+                    })) {
+                        Text(lens ? "なし" : "自動(長いときだけ2行)").tag(0)
+                        ForEach(1..<words.count, id: \.self) { k in
+                            Text(words[..<k].joined(separator: " ") + " ⏎ " + words[k...].joined(separator: " ")).tag(k)
+                        }
+                    }.pickerStyle(.radioGroup).labelsHidden()
+                }
+            }
+        }
+    }
+
+    var body: some View {
+        let table = lens ? model.lenses : model.cameras
+        let sampleEntry = sample(table)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .top, spacing: 16) {
+                VStack(alignment: .leading, spacing: 6) {
+                    if lens {
+                        Text("プレビューは、表示名の欄をクリックした行です。コンパクトでは1行目が左寄せ・2行目が右寄せ、フォーラム標準では1行に並べます")
+                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        breakPicker(table)
+                    } else {
+                        Text("スライドに入れる書式").font(.caption).foregroundStyle(.secondary)
+                        Picker("", selection: $model.cameraFormat) {
+                            ForEach(CameraFormat.allCases) { Text($0.label).tag($0) }
+                        }.pickerStyle(.radioGroup).labelsHidden()
+                        Text("プレビューは、表示名の欄をクリックした行です(2行になるのは「コンパクト」のときだけ)")
+                            .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        breakPicker(table)
+                    }
+                }
+                ZStack {
+                    Color.secondary.opacity(0.12)
+                    if let image { Image(nsImage: image).resizable().scaledToFit() } else { ProgressView() }
+                }
+                .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                .frame(maxWidth: 300)
+                .overlay(Rectangle().stroke(Color.secondary.opacity(0.4)))
+            }
+            .padding([.horizontal, .top])
+            .task(id: "\(lens)\(sampleEntry.id)\(sampleEntry.key)\(sampleEntry.value)\(model.cameraFormat)\(model.layout)\(model.bgHex)\(model.fonts.latin)\(model.fonts.ea)\(model.lineSpacing)\(model.lineGap)\(model.widths)") {
+                // 対応表の編集中の値を反映するため、いまの表から同じ行を引き直す
+                let e = sampleEntry
+                image = lens
+                    ? await LayoutPreview.render(model: model, layout: model.layout, twoUp: false, lens: lensText(e))
+                    : await LayoutPreview.render(model: model, layout: model.layout, twoUp: false, camera: cameraText(e))
+            }
+            TableEditor(title: lens ? "EXIFのレンズ名 → 表示名(未登録ならEXIFの名前をそのまま使います。右端が、スライドに実際に入る文字です)"
+                                    : "EXIFのカメラ型番 → 表示名(右端が、スライドに実際に入る文字です)",
+                        keyLabel: lens ? "EXIFのレンズ名" : "EXIFの型番", valueLabel: "表示名", table: table,
+                        result: { shown(lens ? lensText($0) : cameraText($0)) },
+                        onSelect: { selectedID = $0.id })
+        }
+    }
+}
+
 struct TableEditor: View {
     let title: String, keyLabel: String, valueLabel: String
     @ObservedObject var table: MapTable
+    /// 各行の「スライドに入る文字」。nilなら出さない
+    var result: ((MapEntry) -> String)?
+    /// 表示名の欄をクリックした行
+    var onSelect: ((MapEntry) -> Void)?
 
     var body: some View {
         VStack(alignment: .leading) {
@@ -277,12 +418,20 @@ struct TableEditor: View {
                     HStack {
                         TextField(keyLabel, text: $e.key)
                         Image(systemName: "arrow.right").foregroundStyle(.secondary)
-                        TextField(valueLabel, text: $e.value)
+                        BreakableTextField(placeholder: valueLabel,
+                                           text: Binding(get: { e.value }, set: { e.value = $0; onSelect?(e) }),
+                                           editing: Binding(get: { false }, set: { if $0 { onSelect?(e) } }))
+                        if let result, !(e.key.isEmpty && e.value.isEmpty) {
+                            Text("→ " + result(e)).font(.caption).foregroundStyle(.secondary)
+                                .lineLimit(1).frame(width: 170, alignment: .leading)
+                        }
                         Button {
                             table.entries.removeAll { $0.id == e.id }
                         } label: { Image(systemName: "minus.circle.fill").foregroundStyle(.red) }
                             .buttonStyle(.borderless)
                     }
+                    .contentShape(Rectangle())
+                    .simultaneousGesture(TapGesture().onEnded { onSelect?(e) })
                 }
                 .onDelete { table.entries.remove(atOffsets: $0) }
             }
@@ -563,7 +712,10 @@ struct SpacingSettings: View {
             // スライドの情報欄と同じ構成(カメラ・レンズ → 赤線 → 撮影情報)。点線は各テキストボックスの範囲
             VStack(spacing: 0) {
                 let layout = model.layout
-                let panel = Panel.single(layout).adjusted(model.widths)     // 実際のスライドと同じ寸法
+                var panel = Panel.single(layout).adjusted(model.widths)     // 実際のスライドと同じ寸法
+                // コンパクトでは、撮影情報の文字が標準の赤線より広ければ、赤線・カメラ・撮影情報の幅がそろって広がる(スライドと同じ)
+                let demoW = Int(demo.map { PPTXBuilder.textWidthPt($0, size: layout.fontSize(.shutter), font: model.fonts.latin) }.max()! * 12700)
+                let _ = { if layout == .compact, demoW > panel.lineW - panel.lineAdj { panel.baseExtra = demoW - (panel.lineW - panel.lineAdj) } }()
                 // 調整0のときの、赤線と文字の間隔(pt)。pptxの配置と同じ値
                 let upperBase = layout == .compact ? 3.8 : 3.0, lowerBase = layout == .compact ? 5.0 : 2.4
                 let lowerItems: [(FieldKind, String)] = demo.map { (.shutter, $0) }
@@ -585,7 +737,7 @@ struct SpacingSettings: View {
                     }
                 }
                 .padding(.leading, Double(panel.lowerInsets.l) / 12700 * scale)        // pptxのテキストボックスの左余白(文字が赤線の左端に揃う)
-                .frame(width: max(10, Double(panel.lowerBox(lowerItems, layout: layout).w) / 12700) * scale, alignment: .leading)
+                .frame(width: max(10, Double(layout == .compact ? demoW + 4 * 12700 + panel.lowerAdj : panel.lowerBox(lowerItems, layout: layout).w) / 12700) * scale, alignment: .leading)
                 .overlay(Rectangle().stroke(Color.secondary.opacity(0.5), style: StrokeStyle(lineWidth: 0.5, dash: [3, 2])))
             }
             .foregroundStyle(Color(hex: model.style.textHex)).padding(.horizontal, 12).padding(.vertical, 10)
@@ -687,4 +839,146 @@ struct ProbeRep: NSViewRepresentable {
     let view: ProbeView
     func makeNSView(context: Context) -> ProbeView { view }
     func updateNSView(_ v: ProbeView, context: Context) {}
+}
+
+
+/// ドラッグ中、スクロール領域の上端・下端にポインタを持っていくと自動でスクロールする。
+/// SwiftUIのドラッグ(.draggable)は開始・終了を通知しないので、プレビュー生成時刻を目印に、
+/// 左ボタンが押されている間だけマウス位置を見る。
+struct DragAutoScroll: NSViewRepresentable {
+    nonisolated(unsafe) static var startedAt: Date?
+    @discardableResult static func began() -> Bool { startedAt = Date(); return true }
+
+    func makeNSView(context: Context) -> NSView {
+        let v = ScrollProbe()
+        return v
+    }
+    func updateNSView(_ nsView: NSView, context: Context) {}
+
+    final class ScrollProbe: NSView {
+        private var timer: Timer?
+        override func viewDidMoveToWindow() {
+            timer?.invalidate()
+            guard window != nil else { return }
+            timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { [weak self] _ in self?.tick() }
+            RunLoop.main.add(timer!, forMode: .common)   // ドラッグ中(トラッキングモード)も動かす
+        }
+        deinit { timer?.invalidate() }
+
+        private func tick() {
+            guard DragAutoScroll.startedAt != nil else { return }
+            guard NSEvent.pressedMouseButtons & 1 != 0 else { DragAutoScroll.startedAt = nil; return }
+            guard let sv = enclosingScrollView, let w = sv.window, let doc = sv.documentView else { return }
+            let p = sv.convert(w.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil)
+            let b = sv.bounds
+            guard p.x >= b.minX, p.x <= b.maxX else { return }
+            let zone: CGFloat = 70, maxSpeed: CGFloat = 22
+            let fromTop = sv.isFlipped ? p.y - b.minY : b.maxY - p.y
+            let fromBottom = sv.isFlipped ? b.maxY - p.y : p.y - b.minY
+            var dy: CGFloat = 0   // 正 = 下へ(内容を後ろへ)
+            if fromTop < zone { dy = -maxSpeed * min(1, (zone - fromTop) / zone) }
+            else if fromBottom < zone { dy = maxSpeed * min(1, (zone - fromBottom) / zone) }
+            guard dy != 0 else { return }
+            let clip = sv.contentView
+            var o = clip.bounds.origin
+            let step = doc.isFlipped ? dy : -dy
+            o.y += step
+            let maxY: CGFloat = max(0, doc.frame.height - clip.bounds.height)
+            o.y = min(max(o.y, 0), maxY)
+            clip.scroll(to: o)
+            sv.reflectScrolledClipView(clip)
+        }
+    }
+}
+
+
+/// 写真のカメラ名・レンズ名の横のボタン。押すと、表示名と改行位置を直せるプレビューが開く
+struct NameEditButton: View {
+    @ObservedObject var photo: Photo
+    let lens: Bool
+    @State private var open = false
+    var body: some View {
+        Button { open = true } label: { Image(systemName: "eye") }
+            .buttonStyle(.borderless).help(lens ? "レンズ名のプレビュー・表示名と改行位置の編集" : "カメラ名のプレビュー・表示名と改行位置の編集")
+            .popover(isPresented: $open, arrowEdge: .bottom) { NameEditor(photo: photo, lens: lens) }
+    }
+}
+
+/// スライドのプレビューを見ながら、この機種(レンズ)の表示名と改行位置を決める。
+/// 編集は対応表に書かれて自動で保存され、次に同じ機種を読み込んだときにも使われる
+struct NameEditor: View {
+    @ObservedObject var photo: Photo
+    let lens: Bool
+    @EnvironmentObject var model: AppModel
+    @State private var image: NSImage?
+    @State private var editing = false
+
+    private var key: String { (lens ? photo.exifLens : photo.exifCamera).trimmingCharacters(in: .whitespaces) }
+    private var table: MapTable { lens ? model.lenses : model.cameras }
+    /// 対応表の表示名(レンズは未登録ならEXIFの名前、カメラは未登録なら空)
+    private var name: String { table.lookup(key) ?? (lens ? key : "") }
+
+    private func setName(_ v: String) {
+        if let i = table.entries.firstIndex(where: { $0.key.trimmingCharacters(in: .whitespaces).lowercased() == key.lowercased() }) {
+            table.entries[i].value = v
+        } else {
+            table.entries.append(MapEntry(key: key, value: v))
+        }
+        if lens { photo.lens = v.isEmpty ? key : v }
+        else { photo.camera = model.cameraFormat.text(model: key, name: v) }
+    }
+
+    @ViewBuilder private var breakPicker: some View {
+        let base = (name.isEmpty ? key : name).replacingOccurrences(of: "\n", with: " ")
+        let words = base.split(separator: " ").map(String.init)
+        if words.count >= 2 {
+            let current = name.firstIndex(of: "\n").map { name[..<$0].split(separator: " ").count } ?? 0
+            Text("改行する位置").font(.caption).foregroundStyle(.secondary)
+            Picker("", selection: Binding(get: { current }, set: { k in
+                setName(k == 0 ? words.joined(separator: " ") : words[..<k].joined(separator: " ") + "\n" + words[k...].joined(separator: " "))
+            })) {
+                Text(lens ? "なし" : "自動(長いときだけ2行)").tag(0)
+                ForEach(1..<words.count, id: \.self) { k in
+                    Text(words[..<k].joined(separator: " ") + " ⏎ " + words[k...].joined(separator: " ")).tag(k)
+                }
+            }.pickerStyle(.radioGroup).labelsHidden()
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(lens ? "レンズ名" : "カメラ名").font(.headline)
+            if key.isEmpty {
+                Text("この写真にはEXIFの\(lens ? "レンズ名" : "型番")が無いので、対応表には保存されません。欄に直接入力してください").font(.caption).foregroundStyle(.secondary)
+            } else {
+                Text("EXIF: \(key)").font(.caption).foregroundStyle(.secondary)
+                HStack {
+                    Text("表示名").font(.caption)
+                    BreakableTextField(placeholder: lens ? key : "例: α1 II", text: Binding(get: { name }, set: { setName($0) }), editing: $editing)
+                }
+                breakPicker
+                if !lens {
+                    Text("書式").font(.caption).foregroundStyle(.secondary)
+                    Picker("", selection: $model.cameraFormat) {
+                        ForEach(CameraFormat.allCases) { Text($0.label).tag($0) }
+                    }.pickerStyle(.radioGroup).labelsHidden()
+                        .onChange(of: model.cameraFormat) { _ in photo.camera = model.cameraFormat.text(model: key, name: table.lookup(key)) }
+                }
+                Text("編集は自動で保存され、次回から同じ機種にも使われます").font(.caption2).foregroundStyle(.secondary)
+            }
+            ZStack {
+                Color.secondary.opacity(0.12)
+                if let image { Image(nsImage: image).resizable().scaledToFit() } else { ProgressView() }
+            }
+            .aspectRatio(model.layout == .compact ? 0.155 * 16 / (0.32 * 9) : 16.0 / 9.0, contentMode: .fit)
+            .frame(maxWidth: 300).frame(maxWidth: .infinity)
+            .overlay(Rectangle().stroke(Color.secondary.opacity(0.4)))
+        }
+        .padding().frame(width: 360)
+        .task(id: "\(photo.camera)|\(photo.lens)|\(model.layout)|\(model.bgHex)") {
+            try? await Task.sleep(nanoseconds: 150_000_000)   // 入力中の連続更新をまとめる
+            if Task.isCancelled { return }
+            image = await LayoutPreview.render(model: model, layout: model.layout, twoUp: false, camera: photo.camera, lens: photo.lens, infoPanelOnly: true)
+        }
+    }
 }

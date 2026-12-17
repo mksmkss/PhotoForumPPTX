@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -73,9 +74,16 @@ struct Panel {
     var narrow: Bool
     /// 設定での幅の調整(EMU。0が標準、+で広がる)。それぞれ中心を保ったまま増減する
     var lineAdj = 0, camAdj = 0, lowerAdj = 0, upperGap = 0
+    /// 撮影情報の文字が標準の赤線より広いとき、赤線・カメラ名・撮影情報のボックスをそろって広げる幅(EMU)。コンパクトのみ
+    var baseExtra = 0
+    /// 広がったボックスが写真や紙面の端にかからないよう、横にずらす量(EMU)と、ずらせる右端
+    var shiftX = 0
+    /// 左へ広げてよい限界(写真の右端と情報列の左端の小さい方)
+    var leftLimit: Int { min(colX, photoX + photoMaxW) }
+    var rightLimit = 9044664   // 参考スライドの赤線の右端
     // 狭い列はテンプレートの寸法に合わせる: 文字は列の左端+7.2pt(既定の余白)から、赤線は列の左端+83219、幅933061
-    var lineX: Int { (narrow ? colX + 83219 : 7817723) - lineAdj / 2 }
-    var lineW: Int { (narrow ? 933061 : 1215730) + lineAdj }
+    var lineX: Int { narrow ? colX + 83219 - (baseExtra + lineAdj) / 2 + shiftX : 7817723 - lineAdj / 2 }
+    var lineW: Int { (narrow ? 933061 + baseExtra : 1215730) + lineAdj }
     /// 撮影情報ボックスの位置と幅。文字は左揃えのまま、最も長い行の幅に合わせたボックスを赤線の中心に置く(=文字のかたまりが赤線の中央に来る)
     func lowerBox(_ items: [(FieldKind, String)], layout: SlideLayout) -> (x: Int, w: Int) {
         let widest = items.map { k, t in t.unicodeScalars.reduce(0.0) { $0 + ($1.value < 0x2000 ? layout.fontSize(k) * 0.52 : layout.fontSize(k)) } }.max() ?? 0
@@ -83,8 +91,8 @@ struct Panel {
         return (lineX + lineW / 2 - w / 2, w)
     }
     /// カメラ名・レンズ名のボックス(コンパクト用。赤線の中央に揃う)
-    var camX: Int { colX + 105331 - camAdj / 2 }
-    var camW: Int { 933061 + camAdj }
+    var camX: Int { colX + 83219 - (baseExtra + camAdj) / 2 + shiftX }      // 赤線と同じ中心
+    var camW: Int { 933061 + baseExtra + camAdj }
     /// カメラ・レンズのボックスの幅(pt)。フォーラム標準は情報列の幅、コンパクトは camW
     func cameraBoxPt(_ layout: SlideLayout) -> Double { Double(layout == .compact ? camW : colW + camAdj) / 12700 }
     func adjusted(_ w: BoxWidths) -> Panel {
@@ -101,7 +109,7 @@ struct Panel {
             : Panel(photoX: 0, photoMaxW: 7717561, colX: 8047536, colW: 1143722, narrow: true)
     }
     /// 2段組み(左・右)。右側は右端の列に学籍番号・氏名が入る
-    static let left = Panel(photoX: 0, photoMaxW: 3473576, colX: 3453800, colW: 1143722, narrow: true)
+    static let left = Panel(photoX: 0, photoMaxW: 3473576, colX: 3453800, colW: 1143722, narrow: true, rightLimit: 4540000)
     static let right = Panel(photoX: 4573960, photoMaxW: 3473576, colX: 8028384, colW: 1143722, narrow: true)
 }
 
@@ -319,27 +327,55 @@ enum PPTXBuilder {
         }
 
         let lineY = 4507663
+        let list: [(FieldKind, String)] = [FieldKind.shutter, .focal, .aperture, .iso, .note].compactMap { k in text(k).map { (k, $0) } }
+        // 撮影情報の文字の幅(実フォントで測る)。標準の赤線より広ければ、赤線・カメラ名・撮影情報のボックスをそろって広げて両端をそろえる。
+        // 狭ければ文字のかたまりを赤線の中央に置く(文字は左揃えのまま)
+        var panel = panel
+        var lowerTextW: Int? = list.isEmpty ? nil : Int(list.map { textWidthPt($0.1, size: layout.fontSize($0.0), font: fonts.latin) }.max()! * 12700)
+        // 置ける幅(情報列の左端 〜 隣の写真・紙面の端)に収まらないときは、撮影情報の文字を少し小さくする(下限80%)
+        var lowerScale = 1.0
+        if let t = lowerTextW, t + 2 * 12700 > panel.rightLimit - panel.leftLimit {
+            lowerScale = max(0.8, (Double(panel.rightLimit - panel.leftLimit - 2 * 12700) / Double(t) * 50).rounded(.down) / 50)
+            lowerTextW = Int(Double(t) * lowerScale)
+        }
+        if let t = lowerTextW, t + 2 * 12700 > panel.lineW - panel.lineAdj {
+            panel.baseExtra = t + 2 * 12700 - (panel.lineW - panel.lineAdj)
+            // 中心を保って広げ、写真(左)や紙面の端(右)にかかるなら、かからない位置までずらす
+            let lo = panel.leftLimit
+            panel.shiftX = max(lo, min(panel.lineX, panel.rightLimit - panel.lineW)) - panel.lineX
+        }
         var lensLines = (text(.lens) ?? "").split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
         if lensLines.count == 1, estimateLines(lensLines[0], size: layout.fontSize(.lens), width: panel.camW) > 1 {
             lensLines = balancedSplit(lensLines[0], size: layout.fontSize(.lens))   // 改行がなくても、長ければ2段に分けて左寄せ/右寄せにする
         }
         let camera = text(.camera)
-        let list: [(FieldKind, String)] = [FieldKind.shutter, .focal, .aperture, .iso, .note].compactMap { k in text(k).map { (k, $0) } }
+        // カメラ名: 改行が指定されていればその位置で、なければ長いときだけ2行に均等に分ける
+        var cameraLines = (camera ?? "").split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+        if cameraLines.count == 1, estimateLines(cameraLines[0], size: layout.fontSize(.camera), width: panel.camW) > 1 {
+            cameraLines = balancedSplit(cameraLines[0], size: layout.fontSize(.camera))
+        }
+        // カメラ名の文字サイズ: 行が箱の幅(余白を除く)より広ければ、収まるまで小さくする(下限8pt)
+        let camAvail = Double(panel.camW) / 12700 - 4   // 左右の余白は0にしてあるので、実測との誤差ぶんだけ引く
+        let camMax = layout.fontSize(.camera)
+        let camWide = cameraLines.map { textWidthPt($0, size: camMax, font: fonts.latin) }.max() ?? 0
+        let camSize = camWide > camAvail ? max(8, (camMax * camAvail / camWide * 2).rounded(.down) / 2) : camMax
+        let lowerBoxX: (x: Int, w: Int)? = lowerTextW.map { (panel.lineX + (panel.lineW - $0) / 2 - panel.lowerAdj / 2, $0 + 4 * 12700 + panel.lowerAdj) }   // 実測との誤差で折り返さないよう、右側に4ptの余裕
         if !lensLines.isEmpty || camera != nil || !list.isEmpty {
             shapes += lineShape(id: id, y: lineY, x: panel.lineX, w: panel.lineW); id += 1
         }
         let lensBottom = lineY - 2700 - panel.upperGap                         // 線の上へ積み上げる(カメラ名 → レンズ名を1つのテキストボックスに)
         if !lensLines.isEmpty || camera != nil {
-            let lensBody = Double(lensLines.reduce(0) { $0 + estimateLines($1, size: layout.fontSize(.lens), width: panel.camW) }) * layout.fontSize(.lens) * 1.2 * 12700
-            let camBody = camera.map { Double(estimateLines($0, size: layout.fontSize(.camera), width: panel.camW)) * layout.fontSize(.camera) * 1.2 * 12700 } ?? 0
-            let y = lensBottom - Int(lensBody) - Int(camBody) - 91440 - (lensLines.isEmpty ? 14000 : 0)
-            shapes += cameraLensShape(id: id, y: y, h: Int(lensBody + camBody) + 91440, camera: camera, lines: lensLines, x: panel.camX, w: panel.camW, fonts: fonts, color: style.textHex); id += 1
+            let lensAvail = camAvail
+            let lensBody = Double(lensLines.reduce(0) { $0 + max(1, Int((textWidthPt($1, size: layout.fontSize(.lens), font: fonts.latin) / lensAvail).rounded(.up))) }) * layout.fontSize(.lens) * 1.2 * 12700
+            let camBody = Double(cameraLines.reduce(0) { $0 + max(1, Int((textWidthPt($1, size: camSize, font: fonts.latin) / camAvail).rounded(.up))) }) * camSize * 1.2 * 12700
+            let y = lensBottom - Int(lensBody) - Int(camBody) - 91440 - (lensLines.isEmpty ? 60000 : 0)
+            shapes += cameraLensShape(id: id, y: y, h: Int(lensBody + camBody) + 91440, camera: cameraLines, cameraSize: camSize, lines: lensLines, x: panel.camX, w: panel.camW, fonts: fonts, color: style.textHex); id += 1
         }
         if !list.isEmpty {
             let h = Int(list.reduce(0.0) { $0 + body($1.0, $1.1) * lineSpacing }) + 91440
-            let box = panel.lowerBox(list, layout: layout)
+            let box = lowerBoxX ?? panel.lowerBox(list, layout: layout)
             shapes += lowerShape(id: id, y: 4525086 + Int(lineGap * 12700), h: h, items: list, x: box.x, w: box.w, insets: panel.lowerInsets,
-                                 fonts: fonts, spacing: lineSpacing, color: style.textHex, layout: layout); id += 1
+                                 fonts: fonts, spacing: lineSpacing, color: style.textHex, layout: layout, scale: lowerScale); id += 1
         }
         return shapes
     }
@@ -352,7 +388,7 @@ enum PPTXBuilder {
         case .title:
             guard let t = v(photo.title) else { return nil }
             return t.hasPrefix("「") ? t : "「\(t)」"
-        case .camera: return v(photo.camera)
+        case .camera: return layout == .compact ? v(photo.camera) : v(photo.camera).map { $0.replacingOccurrences(of: "\n", with: " ") }
         case .lens: return layout == .compact ? v(photo.lens) : v(photo.lens).map { $0.replacingOccurrences(of: "\n", with: " ") }
         case .focal: return v(photo.focal).map { layout == .compact ? "Focal Length: \($0)mm" : "\($0)mm" }
         case .shutter: return v(photo.shutter).map { "Shutter Speed: \($0) sec" }
@@ -368,9 +404,9 @@ enum PPTXBuilder {
     }
 
     /// 撮影情報(シャッタースピード/F値/ISO/備考)を1つのテキストボックスにまとめ、左揃え。行間は spacing(1.0 = 100%)
-    static func lowerShape(id: Int, y: Int, h: Int, items: [(FieldKind, String)], x: Int, w: Int, insets: (l: Int, r: Int), fonts: SlideFonts, spacing: Double, color: String, layout: SlideLayout = .forum) -> String {
+    static func lowerShape(id: Int, y: Int, h: Int, items: [(FieldKind, String)], x: Int, w: Int, insets: (l: Int, r: Int), fonts: SlideFonts, spacing: Double, color: String, layout: SlideLayout = .forum, scale: Double = 1) -> String {
         let paras = items.map { k, t -> String in
-            let sz = Int(layout.fontSize(k) * 100)
+            let sz = Int(layout.fontSize(k) * scale * 100)
             let ppr = "<a:pPr algn=\"l\"><a:lnSpc><a:spcPct val=\"\(Int((spacing * 100000).rounded()))\"/></a:lnSpc></a:pPr>"
             return "<a:p>\(ppr)<a:r><a:rPr \(langAttrs(t)) sz=\"\(sz)\" dirty=\"0\"><a:solidFill><a:srgbClr val=\"\(color)\"/></a:solidFill><a:latin typeface=\"\(esc(fonts.latin))\"/><a:ea typeface=\"\(esc(fonts.ea))\"/></a:rPr><a:t>\(esc(t))</a:t></a:r></a:p>"
         }.joined()
@@ -396,6 +432,12 @@ enum PPTXBuilder {
     }
 
     /// 1行に収まらないレンズ名を、2行の幅がなるべく揃うように単語の切れ目で2つに分ける
+    /// 文字列の幅(pt)。実際のフォントで測る(無ければシステムフォント)
+    static func textWidthPt(_ s: String, size: Double, font: String) -> Double {
+        let f = NSFont(name: font, size: size) ?? NSFont.systemFont(ofSize: size)
+        return Double((s as NSString).size(withAttributes: [.font: f]).width)
+    }
+
     static func balancedSplit(_ s: String, size: Double) -> [String] {
         let words = s.split(separator: " ").map(String.init)
         guard words.count >= 2 else { return [s] }
@@ -419,16 +461,16 @@ enum PPTXBuilder {
     }
 
     /// カメラ名+レンズ名のボックス。行送りは文字サイズの1.2倍に固定(別ボックスだった頃と同じ位置になる)。カメラ名は中央。レンズ名は1行なら中央、2行以上なら 1行目を左寄せ・最後の行を右寄せ(間は左寄せ)
-    static func cameraLensShape(id: Int, y: Int, h: Int, camera: String?, lines: [String], x: Int, w: Int, fonts: SlideFonts, color: String) -> String {
+    static func cameraLensShape(id: Int, y: Int, h: Int, camera: [String], cameraSize: Double, lines: [String], x: Int, w: Int, fonts: SlideFonts, color: String) -> String {
         func para(_ t: String, algn: String, size: Double) -> String {
             "<a:p><a:pPr algn=\"\(algn)\"><a:lnSpc><a:spcPts val=\"\(Int((size * 120).rounded()))\"/></a:lnSpc></a:pPr><a:r><a:rPr \(langAttrs(t)) sz=\"\(Int(size * 100))\" dirty=\"0\"><a:solidFill><a:srgbClr val=\"\(color)\"/></a:solidFill><a:latin typeface=\"\(esc(fonts.latin))\"/><a:ea typeface=\"\(esc(fonts.ea))\"/></a:rPr><a:t>\(esc(t))</a:t></a:r></a:p>"
         }
-        var paras = camera.map { para($0, algn: "ctr", size: SlideLayout.compact.fontSize(.camera)) } ?? ""
+        var paras = camera.map { para($0, algn: "ctr", size: cameraSize) }.joined()
         paras += lines.enumerated().map { i, t in
             para(t, algn: lines.count == 1 ? "ctr" : (i == lines.count - 1 ? "r" : "l"), size: SlideLayout.compact.fontSize(.lens))
         }.joined()
         return """
-        <p:sp><p:nvSpPr><p:cNvPr id="\(id)" name="カメラ・レンズ名"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="\(x)" y="\(y)"/><a:ext cx="\(w)" cy="\(h)"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/></p:spPr><p:txBody><a:bodyPr wrap="square" rtlCol="0"><a:spAutoFit/></a:bodyPr><a:lstStyle/>\(paras)</p:txBody></p:sp>
+        <p:sp><p:nvSpPr><p:cNvPr id="\(id)" name="カメラ・レンズ名"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="\(x)" y="\(y)"/><a:ext cx="\(w)" cy="\(h)"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/></p:spPr><p:txBody><a:bodyPr wrap="square" lIns="0" rIns="0" rtlCol="0"><a:spAutoFit/></a:bodyPr><a:lstStyle/>\(paras)</p:txBody></p:sp>
         """
     }
 
